@@ -1,0 +1,473 @@
+XCRUN := xcrun
+XCRUN_OK := $(shell python3 -c 'import subprocess, sys; r = subprocess.run(["xcrun", "-sdk", "macosx", "clang++", "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, start_new_session=True); sys.exit(0 if r.returncode == 0 else 1)' 2>/dev/null && echo 1 || echo 0)
+ifeq ($(XCRUN_OK),0)
+export DEVELOPER_DIR := /Library/Developer/CommandLineTools
+HAS_METAL_TOOL := 0
+else
+HAS_METAL_TOOL := $(shell python3 -c 'import subprocess, sys; r = subprocess.run(["xcrun", "-sdk", "macosx", "-f", "metal"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, start_new_session=True); sys.exit(0 if r.returncode == 0 else 1)' 2>/dev/null && echo 1 || echo 0)
+endif
+CXX := $(XCRUN) -sdk macosx clang++
+METAL := $(XCRUN) -sdk macosx metal
+METALLIB := $(XCRUN) -sdk macosx metallib
+AR := $(XCRUN) -sdk macosx ar
+METAL_BUNDLE := dev/tools/metal_bundle.py
+SYSTEM_NAME := $(shell uname -s)
+SYSTEM_ARCH := $(shell uname -m)
+VENV := .venv
+PYTHON = $(VENV)/bin/python
+# Holds the hash of the requirements the environment was last installed from.
+VENV_STAMP = $(VENV)/.requirements-installed
+# Held while the environment is set up. lockf waits for it without a word, so
+# each wait for it is announced first.
+INSTALL_LOCK = $(VENV).install.lock
+ANNOUNCE_INSTALL_WAIT = /usr/bin/lockf -s -k -t 0 "$(INSTALL_LOCK)" true \
+	|| echo "Another setup of $(VENV) is running; waiting..."
+REQUIREMENTS := install/requirements.txt
+PYTHON_CANDIDATES ?= python3.13 python3 python3.12 python3.14 python3.15
+BUILD_ID_PYTHON ?= python3
+SPLASH_MAKEFILE := $(abspath $(firstword $(MAKEFILE_LIST)))
+MODEL ?=
+# MODEL with the installer's source options selects one installation
+# (docs/models.md, Upstream model loading); every model target passes them.
+# LANGUAGE_ONLY=1 selects the text-only installation; 0 or empty, the one
+# with vision.
+REVISION ?=
+DRAFT_MODEL ?=
+DRAFT_REVISION ?=
+LANGUAGE_ONLY ?=
+MODEL_ARGS = --model "$(MODEL)" $(if $(REVISION),--revision "$(REVISION)") \
+	$(if $(DRAFT_MODEL),--draft-model "$(DRAFT_MODEL)") \
+	$(if $(DRAFT_REVISION),--draft-revision "$(DRAFT_REVISION)") \
+	$(if $(filter 1,$(LANGUAGE_ONLY)),--language-only)
+MODEL_INSTALL = $(PYTHON) install/models.py $(MODEL_ARGS)
+# The installation's selection link, as the installer names it.
+MODEL_ROOT = $(if $(MODEL),$(shell $(MODEL_INSTALL) link))
+# Where the release targets record the model's results. No ':' in the name:
+# CI's artifact upload refuses paths holding one.
+MODEL_RESULTS = build/release/$(subst :,--,$(subst /,--,$(MODEL)))
+
+BUILD := build
+METAL_INDEX := $(BUILD)/metal-index
+TARGET := $(BUILD)/splash
+METAL_BUILD := $(BUILD)/metal
+# Production kernels are grouped by execution phase under
+# runtime/metal/kernels/{prefill,decode,shared}; every .metal file there is
+# compiled into the metallib. Templates both phases instantiate live in
+# kernels/common/, the host/shader contract in runtime/metal/abi/;
+# kernels/host_step.metal builds into a library of its own (HOST_STEP_LIB).
+PRODUCTION_KERNEL_SOURCES := $(sort $(wildcard \
+	runtime/metal/kernels/prefill/*.metal \
+	runtime/metal/kernels/decode/*.metal \
+	runtime/metal/kernels/shared/*.metal))
+PRODUCTION_KERNEL_NAMES := \
+	$(patsubst runtime/metal/kernels/%.metal,%,$(PRODUCTION_KERNEL_SOURCES))
+PRODUCTION_AIRS := $(addprefix $(METAL_BUILD)/, \
+	$(addsuffix .air,$(PRODUCTION_KERNEL_NAMES)))
+KERNEL_HEADERS := $(sort $(wildcard runtime/metal/abi/*.h \
+	runtime/metal/kernels/common/*.h))
+# macOS 26.4 is the tested floor: the engine refuses older systems at
+# startup, and every binary and metallib records it. The MPP kernels need
+# macOS 26.2 or newer, and MPP chooses its code path by this target.
+MACOS_MIN_VERSION := 26.4
+MACOS_TARGET_FLAG := -mmacosx-version-min=$(MACOS_MIN_VERSION)
+PROD_METALFLAGS := -std=metal4.0 -O3 -Wall -Wextra -Werror -Iruntime \
+	$(MACOS_TARGET_FLAG)
+ENGINE_CXXFLAGS := -std=c++20 -O3 -Wall -Wextra -Werror -Iruntime \
+	$(MACOS_TARGET_FLAG)
+ENGINE_OBJCXXFLAGS := $(ENGINE_CXXFLAGS) -fobjc-arc
+LIB := $(BUILD)/splash.metallib
+# The spin of awake host steps reaches a memory scope through Metal's internals
+# (#pragma METAL internals), which a later Metal compiler may refuse. It builds
+# beside the metallib, and a compiler that refuses it only warns: the engine
+# then runs awake host steps as plain ones (metal/MetalBackend.hpp, EventStep).
+HOST_STEP_SOURCE := runtime/metal/kernels/host_step.metal
+HOST_STEP_LIB := $(BUILD)/host-step.metallib
+.PHONY: all clean force-build-identity install \
+	install-environment _install-environment \
+	platform-check model-selection preflight
+
+all: $(TARGET)
+
+# The installer checks a model's configuration with the engine (build/splash
+# model-check) before it downloads any weight. It takes the models' own lock
+# for what it writes; the download holds up no other setup of the
+# environment.
+install: model-selection platform-check install-environment $(TARGET)
+	$(MODEL_INSTALL) prepare
+
+model-selection:
+	@test -n "$(MODEL)" || { \
+		echo "error: set MODEL to a model ID as splash serve --model takes it (OWNER/REPO[:VARIANT])" >&2; \
+		exit 1; \
+	}
+	@case "$(LANGUAGE_ONLY)" in ""|0|1) ;; *) \
+		echo "error: LANGUAGE_ONLY is 1 (text only) or 0" >&2; \
+		exit 1;; \
+	esac
+
+platform-check:
+	@test "$(SYSTEM_NAME)" = Darwin && test "$(SYSTEM_ARCH)" = arm64 || { \
+		echo "error: Splash requires an Apple Silicon Mac" >&2; \
+		exit 1; \
+	}
+	@command -v "$(XCRUN)" >/dev/null 2>&1 || { \
+		echo "error: Apple Command Line Tools or Xcode is required" >&2; \
+		exit 1; \
+	}
+	@"$(XCRUN)" -sdk macosx -f clang++ >/dev/null 2>&1 || { \
+		echo "error: clang++ is required" >&2; \
+		exit 1; \
+	}
+
+install-environment:
+	@$(ANNOUNCE_INSTALL_WAIT)
+	@/usr/bin/lockf -k "$(INSTALL_LOCK)" $(MAKE) --no-print-directory \
+		-f "$(SPLASH_MAKEFILE)" _install-environment
+
+# The environment is created from the interpreter under the candidate's
+# installation prefix (sys.base_prefix). A symlinked launcher, such as uv's,
+# names a directory without the standard library, and a resolved path names a
+# versioned Homebrew keg that brew upgrade deletes; Homebrew's prefix is its
+# stable opt path.
+_install-environment:
+	@set -eu; \
+	if test -f "$(VENV)/pyvenv.cfg" && test -x "$(PYTHON)" \
+		&& "$(PYTHON)" -c 'import sys; raise SystemExit(not ((3, 12) <= sys.version_info[:2] < (3, 16) and sys.prefix != sys.base_prefix))' \
+			>/dev/null 2>&1 \
+		&& "$(PYTHON)" -m pip --version >/dev/null 2>&1; then \
+		:; \
+	else \
+		bootstrap=; \
+		for candidate in $(PYTHON_CANDIDATES); do \
+			command -v "$$candidate" >/dev/null 2>&1 || continue; \
+			base=$$("$$candidate" -c 'import os, sys; path = os.path.join(sys.base_prefix, "bin", "python%d.%d" % sys.version_info[:2]); print(path if os.path.exists(path) else getattr(sys, "_base_executable", sys.executable))') \
+				|| continue; \
+			"$$base" -c 'import sys; raise SystemExit(not ((3, 12) <= sys.version_info[:2] < (3, 16)))' \
+				>/dev/null 2>&1 || continue; \
+			bootstrap=$$base; \
+			break; \
+		done; \
+		test -n "$$bootstrap" || { \
+			echo "error: Python 3.12, 3.13, 3.14, or 3.15 is required" >&2; \
+			exit 1; \
+		}; \
+		if test -L "$(VENV)"; then \
+			echo "error: refusing to rebuild symlinked environment $(VENV)" >&2; \
+			exit 1; \
+		fi; \
+		if test -e "$(VENV)"; then \
+			test -d "$(VENV)" && test -f "$(VENV)/pyvenv.cfg" || { \
+				echo "error: refusing to clear non-venv path $(VENV)" >&2; \
+				exit 1; \
+			}; \
+			echo "Rebuilding unsupported or broken environment in $(VENV)..."; \
+			"$$bootstrap" -m venv --clear "$(VENV)"; \
+		else \
+			"$$bootstrap" -m venv "$(VENV)"; \
+		fi; \
+	fi; \
+	$(call install-requirements,--only-binary=:all:,$(REQUIREMENTS),$(VENV_STAMP))
+
+# Shell steps that pip install $(1) -r $(2) unless stamp $(3) holds the file's
+# digest. The stamp is written whole and only after pip check passes, so an
+# interrupted or conflicting install is retried.
+install-requirements = \
+	hash=$$(shasum -a 256 "$(2)" | awk '{print $$1}'); \
+	if test "$$(cat "$(3)" 2>/dev/null)" != "$$hash"; then \
+		rm -f "$(3)"; \
+		if "$(PYTHON)" -c 'import sys; raise SystemExit(not (sys.version_info[:2] >= (3, 15)))'; then \
+			req_tmp=$$(mktemp "$(VENV)/req.tmp.XXXXXX"); \
+			sed 's/ --hash=.*//' "$(2)" > "$$req_tmp"; \
+			"$(PYTHON)" -m pip install $(1) -r "$$req_tmp" || "$(PYTHON)" -m pip install -r "$$req_tmp"; \
+			rm -f "$$req_tmp"; \
+		else \
+			"$(PYTHON)" -m pip install $(1) -r "$(2)"; \
+		fi; \
+		"$(PYTHON)" -m pip check; \
+		tmp=$$(mktemp "$(3).tmp.XXXXXX"); \
+		trap 'rm -f "$$tmp"' EXIT INT TERM; \
+		echo "$$hash" > "$$tmp"; \
+		mv "$$tmp" "$(3)"; \
+		trap - EXIT INT TERM; \
+	fi
+
+preflight: model-selection
+	@test -x $(PYTHON) || { \
+		echo "error: Splash is not installed; run 'make install MODEL=$(MODEL)' first" >&2; \
+		exit 1; \
+	}
+	@$(MODEL_INSTALL) verify
+	@$(PYTHON) -m pip check >/dev/null
+	@TRANSFORMERS_VERBOSITY=error $(PYTHON) -c 'import server.server'
+
+ifeq ($(HAS_METAL_TOOL),1)
+$(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS)
+	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) -c $< -o $@
+
+# A new file each time: a running server has the old one mapped.
+$(LIB): $(PRODUCTION_AIRS)
+	$(RM) $@
+	$(RUN_CONFIGURED) $(METALLIB) $(BUILD_INPUTS) -o $@
+
+$(HOST_STEP_LIB): $(HOST_STEP_SOURCE)
+	$(RM) $@
+	$(RUN_CONFIGURED) $(METAL) $(PROD_METALFLAGS) $< -o $@ || { rm -f $@; \
+		echo "warning: Metal did not build $@; awake host steps will run as plain ones" >&2; }
+else
+$(METAL_INDEX): dev/tools/metal_index.mm
+	@mkdir -p $(dir $@)
+	$(CXX) -std=c++20 -O2 -fobjc-arc -framework Foundation -framework Metal $< -o $@
+
+$(METAL_BUILD)/%.air: runtime/metal/kernels/%.metal $(KERNEL_HEADERS) $(METAL_BUNDLE)
+	$(RUN_CONFIGURED) $(BUILD_ID_PYTHON) $(METAL_BUNDLE) -Iruntime -o $@ $<
+
+$(LIB): $(PRODUCTION_AIRS) $(METAL_BUNDLE) | $(METAL_INDEX)
+	$(RM) $@
+	$(RUN_CONFIGURED) $(BUILD_ID_PYTHON) $(METAL_BUNDLE) -o $@ $(filter %.air,$(BUILD_INPUTS))
+	$(METAL_INDEX) $@
+
+$(HOST_STEP_LIB): $(HOST_STEP_SOURCE) $(METAL_BUNDLE) | $(METAL_INDEX)
+	$(RM) $@
+	$(RUN_CONFIGURED) $(BUILD_ID_PYTHON) $(METAL_BUNDLE) -Iruntime -o $@ $< && $(METAL_INDEX) $@ || { rm -f $@; \
+		echo "warning: Metal did not build $@; awake host steps will run as plain ones" >&2; }
+endif
+
+ENGINE_BUILD := $(BUILD)/engine
+ENGINE_LIBRARY := $(ENGINE_BUILD)/libsplash.a
+ENGINE_LINKFLAGS := -framework Foundation -framework Metal -framework IOKit \
+	-framework IOSurface -framework AVFoundation -framework CoreMedia \
+	-framework CoreVideo
+ENGINE_DEPFLAGS := -MMD -MP
+# Configuration belongs to each successful output, not to a shared timestamp:
+# macOS make can treat a new stamp and an old binary in the same second as equal.
+BUILD_CONFIG_TOOL := dev/tools/build_config.py
+shell-quote = '$(subst ','"'"',$(1))'
+digest = $(shell printf %s $(call shell-quote,$(1)) | shasum -a 256 | cut -c1-16)
+# Production outputs record only the production rules and their own tools'
+# flags: a test rule in dev/native.mk or a C++ flag does not rebuild the
+# kernels, nor a Metal flag the engine objects.
+BUILD_RULES := $(shell shasum -a 256 Makefile $(BUILD_CONFIG_TOOL))
+CONFIG_DIGEST := $(call digest,$(BUILD_RULES)|$(CXX)|$(ENGINE_CXXFLAGS)|$(ENGINE_OBJCXXFLAGS)|\
+	$(ENGINE_DEPFLAGS)|$(ENGINE_LINKFLAGS)|$(AR))
+METAL_CONFIG_DIGEST := $(call digest,$(BUILD_RULES)|$(METAL)|$(PROD_METALFLAGS)|$(METALLIB))
+# CONFIGURED, at the end, names every output with its configuration, as CONFIG=OUTPUT.
+RUN_CONFIGURED = $(BUILD_ID_PYTHON) $(BUILD_CONFIG_TOOL) record \
+	--output $(call shell-quote,$@) --config $(patsubst %=$@,%,$(filter %=$@,$(CONFIGURED))) --
+BUILD_INPUTS = $(filter-out force-build-config,$^)
+BUILD_ID_SCRIPT := dev/tools/build_identity.py
+BUILD_ID_HEADER := $(ENGINE_BUILD)/BuildIdentity.hpp
+BUILD_ID_STAMP := $(ENGINE_BUILD)/build-identity.json
+BUILD_ID_CONSTANT_ARGS = \
+	--constant 'engine_cxxflags=$(ENGINE_CXXFLAGS)' \
+	--constant 'engine_objcxxflags=$(ENGINE_OBJCXXFLAGS)' \
+	--constant 'engine_linkflags=$(ENGINE_LINKFLAGS)' \
+	--constant 'production_metalflags=$(PROD_METALFLAGS)'
+BUILD_ID_ARGS = --header $(BUILD_ID_HEADER) --stamp $(BUILD_ID_STAMP) $(BUILD_ID_CONSTANT_ARGS)
+ENGINE_MAIN_OBJECT := $(ENGINE_BUILD)/main.o
+# Objects with the test seams metal/BackendInstrumentation.hpp,
+# ane/ProgramInstrumentation.hpp and model/RuntimeInstrumentation.hpp declare.
+# Only tests and benchmarks link them, ahead of the engine library, whose own
+# object the linker then never pulls.
+ENGINE_INSTRUMENTED_METAL_OBJECT := $(ENGINE_BUILD)/metal/MetalBackendInstrumented.o
+ENGINE_INSTRUMENTED_ANE_OBJECT := $(ENGINE_BUILD)/ane/ProgramInstrumented.o
+ENGINE_INSTRUMENTED_RUNTIME_OBJECT := $(ENGINE_BUILD)/model/RuntimeInstrumented.o
+ENGINE_CPP_SOURCES := \
+	runtime/ops/AneFfn.cpp \
+	runtime/ops/AneFfnCalibration.cpp \
+	runtime/ops/AneFfnMeasurement.cpp \
+	runtime/ops/DenseAttention.cpp \
+	runtime/ops/DenseLinear.cpp \
+	runtime/ops/DraftAttention.cpp \
+	runtime/ops/DraftSelector.cpp \
+	runtime/ops/Embedding.cpp \
+	runtime/ops/ExecutionPlans.cpp \
+	runtime/ops/GDN.cpp \
+	runtime/ops/InklingVision.cpp \
+	runtime/ops/MuseGlimmerVision.cpp \
+	runtime/ops/Linear.cpp \
+	runtime/ops/LinearGguf.cpp \
+	runtime/ops/Trellis.cpp \
+	runtime/ops/Lora.cpp \
+	runtime/ops/KernelSelection.cpp \
+	runtime/ops/MoE.cpp \
+	runtime/ops/Normalization.cpp \
+	runtime/ops/HyperConnection.cpp \
+	runtime/ops/NgramEmbedding.cpp \
+	runtime/ops/ShortConvolution.cpp \
+	runtime/ops/BlockResidualMix.cpp \
+	runtime/ops/MessageGate.cpp \
+	runtime/ops/LogitFinish.cpp \
+	runtime/ops/RelativeAttention.cpp \
+	runtime/ops/BlockIndexer.cpp \
+	runtime/ops/PagedAttention.cpp \
+	runtime/ops/PageStorage.cpp \
+	runtime/ops/KvSlotFormat.cpp \
+	runtime/ops/RoPE.cpp \
+	runtime/ops/RowCopy.cpp \
+	runtime/ops/Sampling.cpp \
+	runtime/ops/StateCodec.cpp \
+	runtime/ops/Vision.cpp \
+	runtime/metal/DeviceCapabilities.cpp \
+	runtime/engine/MemoryPlan.cpp \
+	runtime/engine/StreamedMemoryPlan.cpp \
+	runtime/engine/AneFfnStartup.cpp \
+	runtime/engine/Scheduler.cpp \
+	runtime/engine/Cache.cpp \
+	runtime/engine/WriteBehind.cpp \
+	runtime/engine/Engine.cpp \
+	runtime/engine/EngineMemory.cpp \
+	runtime/engine/PassCommand.cpp \
+	runtime/engine/WeightResidency.cpp \
+	runtime/engine/MemoryGovernor.cpp \
+	runtime/engine/MemoryLedger.cpp \
+	runtime/engine/MemoryControl.cpp \
+	runtime/engine/KvPool.cpp \
+	runtime/engine/KvCache.cpp \
+	runtime/engine/KvPageTier.cpp \
+	runtime/engine/CacheDirectory.cpp \
+	runtime/engine/DiskSpace.cpp \
+	runtime/engine/StateCache.cpp \
+	runtime/model/DraftContextPlan.cpp \
+	runtime/engine/Protocol.cpp \
+	runtime/engine/NativeRuntime.cpp \
+	runtime/engine/NativeArguments.cpp \
+	runtime/engine/FdTransport.cpp \
+	runtime/engine/MemoryAudit.cpp \
+	runtime/engine/Status.cpp \
+	runtime/model/WeightStore.cpp \
+	runtime/model/GgufFile.cpp \
+	runtime/model/GgufImage.cpp \
+	runtime/model/GgufTarget.cpp \
+	runtime/model/SafetensorsImage.cpp \
+	runtime/model/SafetensorsTarget.cpp \
+	runtime/model/DraftCheckpoint.cpp \
+	runtime/model/WeightSource.cpp \
+	runtime/model/SsdReaders.cpp \
+	runtime/model/SparseRowStore.cpp \
+	runtime/model/WeightImages.cpp \
+	runtime/model/GgufPreparation.cpp \
+	runtime/model/OqhImage.cpp \
+	runtime/model/SlotRecycler.cpp \
+	runtime/model/ExpertStore.cpp \
+	runtime/model/StepCosts.cpp \
+	runtime/model/VerifyBudget.cpp \
+	runtime/model/LookupProposals.cpp \
+	runtime/model/Qwen3_6Moe.cpp \
+	runtime/model/Qwen3_8.cpp \
+	runtime/model/Qwen4Exp.cpp \
+	runtime/model/Qwen4Loop.cpp \
+	runtime/model/Qwen4Steps.cpp \
+	runtime/model/Qwen4ExpTarget.cpp \
+	runtime/model/Flint.cpp \
+	runtime/model/Inkling2Loop.cpp \
+	runtime/model/Inkling2LoopGguf.cpp \
+	runtime/model/Inkling2LoopSafetensors.cpp \
+	runtime/model/Inkling2LoopSteps.cpp \
+	runtime/model/Inkling2LoopTarget.cpp \
+	runtime/model/MuseGlimmer.cpp \
+	runtime/model/MuseGlimmerGguf.cpp \
+	runtime/model/MuseGlimmerSafetensors.cpp \
+	runtime/model/MuseGlimmerTarget.cpp \
+	runtime/model/InklingVision.cpp \
+	runtime/model/MuseGlimmerVision.cpp \
+	runtime/model/QwenVision.cpp \
+	runtime/model/VisionPreparation.cpp \
+	runtime/model/VisionLoader.cpp \
+	runtime/model/QwenTarget.cpp \
+	runtime/model/QwenTargetLoader.cpp \
+	runtime/model/DFlashDraft.cpp \
+	runtime/model/ModelFactory.cpp \
+	runtime/model/LoraAdapter.cpp \
+	runtime/model/ModelSizing.cpp \
+	runtime/model/SlotFile.cpp \
+	runtime/model/KvCopyRead.cpp \
+	runtime/model/KvBlockCache.cpp \
+	runtime/model/KvHistoryStream.cpp \
+	runtime/model/SpilledKvReads.cpp \
+	runtime/model/QwenState.cpp \
+	runtime/model/Runtime.cpp \
+	runtime/model/RuntimeArenas.cpp
+ENGINE_MM_SOURCES := \
+	runtime/ane/Handoff.mm \
+	runtime/ane/Program.mm \
+	runtime/model/SafetensorsCheckpoint.mm \
+	runtime/model/ModelDescriptor.mm \
+	runtime/engine/ThermalState.mm \
+	runtime/engine/RuntimeResources.mm \
+	runtime/engine/Bootstrap.mm \
+	runtime/VideoFrames.mm \
+	runtime/metal/MetalBackend.mm
+ENGINE_OBJECTS := \
+	$(patsubst runtime/%.cpp,$(ENGINE_BUILD)/%.o,$(ENGINE_CPP_SOURCES)) \
+	$(patsubst runtime/%.mm,$(ENGINE_BUILD)/%.o,$(ENGINE_MM_SOURCES))
+PRODUCTION_CONFIG_TARGETS := $(ENGINE_OBJECTS) $(ENGINE_MAIN_OBJECT) \
+	$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_INSTRUMENTED_ANE_OBJECT) \
+	$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT) \
+	$(ENGINE_LIBRARY) $(TARGET)
+
+-include $(patsubst %.o,%.d,$(filter %.o,$(PRODUCTION_CONFIG_TARGETS)))
+
+force-build-identity:
+
+$(BUILD_ID_STAMP): force-build-identity
+	@$(BUILD_ID_PYTHON) $(BUILD_ID_SCRIPT) write $(BUILD_ID_ARGS) >/dev/null
+
+$(BUILD_ID_HEADER): $(BUILD_ID_STAMP)
+	@:
+
+$(ENGINE_BUILD)/%.o: runtime/%.cpp
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_BUILD)/%.o: runtime/%.mm
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) -c $< -o $@
+
+$(ENGINE_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \
+		-DSPLASH_BACKEND_INSTRUMENTATION=1 -c $< -o $@
+
+$(ENGINE_INSTRUMENTED_ANE_OBJECT): runtime/ane/Program.mm
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \
+		-DSPLASH_ANE_INSTRUMENTATION=1 -c $< -o $@
+
+$(ENGINE_INSTRUMENTED_RUNTIME_OBJECT): runtime/model/Runtime.cpp
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_CXXFLAGS) $(ENGINE_DEPFLAGS) \
+		-DSPLASH_RUNTIME_INSTRUMENTATION=1 -c $< -o $@
+
+$(ENGINE_MAIN_OBJECT): runtime/main.mm $(BUILD_ID_HEADER)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \
+		-include $(BUILD_ID_HEADER) -c $< -o $@
+
+$(ENGINE_LIBRARY): $(ENGINE_OBJECTS)
+	$(RM) $@
+	$(RUN_CONFIGURED) $(AR) rcs $@ $(BUILD_INPUTS)
+
+$(TARGET): $(ENGINE_MAIN_OBJECT) $(ENGINE_LIBRARY) $(LIB) | $(HOST_STEP_LIB)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_MAIN_OBJECT) $(ENGINE_LIBRARY) \
+		$(ENGINE_LINKFLAGS) -o $@
+
+clean:
+	rm -rf $(BUILD)
+
+-include dev/Makefile
+
+# Removing a wildcard input removes its timestamp dependency too. Record the
+# input names with the affected Metal outputs: header changes recompile AIRs,
+# while source-set changes only relink the production metallib.
+PRODUCTION_AIR_CONFIG := $(call digest,$(METAL_CONFIG_DIGEST)|$(KERNEL_HEADERS))
+PRODUCTION_LIB_CONFIG := $(call digest,$(PRODUCTION_AIR_CONFIG)|$(PRODUCTION_KERNEL_SOURCES))
+TEST_KERNEL_CONFIG := $(call digest,$(TEST_CONFIG_DIGEST)|$(PRODUCTION_LIB_CONFIG)|$(TEST_AIRS))
+# The dev include defines the output sets of the tests and tools.
+CONFIGURED := $(addprefix $(CONFIG_DIGEST)=,$(PRODUCTION_CONFIG_TARGETS)) \
+	$(addprefix $(METAL_CONFIG_DIGEST)=,$(HOST_STEP_LIB)) \
+	$(addprefix $(PRODUCTION_AIR_CONFIG)=,$(PRODUCTION_AIRS)) \
+	$(addprefix $(PRODUCTION_LIB_CONFIG)=,$(LIB)) \
+	$(addprefix $(TEST_CONFIG_DIGEST)=,$(TEST_CONFIG_TARGETS)) \
+	$(addprefix $(TEST_KERNEL_CONFIG)=,$(TEST_KERNEL_CONFIG_TARGETS))
+# One read-only process checks them all, as every make parses this. A mismatched output has a real force dependency
+# even within one timestamp tick; only its successful recipe updates its .config record.
+STALE_CONFIG_TARGETS := $(shell $(BUILD_ID_PYTHON) $(BUILD_CONFIG_TOOL) stale $(CONFIGURED))
+.PHONY: force-build-config
+force-build-config:
+ifneq ($(strip $(STALE_CONFIG_TARGETS)),)
+$(STALE_CONFIG_TARGETS): force-build-config
+endif
